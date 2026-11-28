@@ -1,0 +1,739 @@
+diff --git a/obsidian-plugin/argumentation-annotations/main.js b/obsidian-plugin/argumentation-annotations/main.js
+new file mode 100644
+index 0000000..c7e257e
+--- /dev/null
++++ b/obsidian-plugin/argumentation-annotations/main.js
+@@ -0,0 +1,275 @@
++const {
++  Plugin,
++  MarkdownView,
++  Notice,
++  SuggestModal,
++  Modal,
++  Setting,
++  parseYaml,
++} = require("obsidian")
++
++const presets = {
++  highlight: ["argument", "evidence", "important", "unimportant", "definition"],
++  inline: ["comment", "note", "question"],
++  callout: ["argument", "rhetoric", "commentary"],
++}
++const title = (label) => label.charAt(0).toUpperCase() + label.slice(1).replace(/[-_]/g, " ")
++const frameworks = {
++  Standard_form: ["1. **Premise 1:** ", "2. **Premise 2:** ", "**Conclusion:** "],
++  Toulmin_model: [
++    "**Claim:** ",
++    "**Grounds:** ",
++    "**Warrant:** ",
++    "**Backing:** ",
++    "**Qualifier:** ",
++    "**Rebuttal:** ",
++  ],
++  AIF: ["**Premises:** ", "**Inference:** ", "**Conclusion:** "],
++  Walton_scheme: ["**Scheme:** ", "**Premises:** ", "**Conclusion:** ", "**Critical questions:** "],
++}
++
++// Ignore examples in Markdown code when discovering labels and IDs. Preserve offsets.
++function searchable(source) {
++  return source.replace(
++    /^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\1[\t ]*$|(`+)[^\n]*?\2/gm,
++    (match) => match.replace(/[^\n]/g, " "),
++  )
++}
++function allArgs(source) {
++  const found = new Set()
++  const pattern = /(?:\{Argument:|<highlight:argument:|\[!argument\|)([\w.-]+)(?=[}>:])/gi
++  for (const match of source.matchAll(pattern)) found.add(match[1])
++  return [...found]
++}
++function currentArg(source, offset) {
++  const active = new Set()
++  for (const m of source
++    .slice(0, offset)
++    .matchAll(/(?:\{(\/?)Argument:([\w.-]+)\}|<(\/?)highlight:argument:([\w.-]+)>)/gi)) {
++    const id = m[2] ?? m[4]
++    if (m[1] || m[3]) active.delete(id)
++    else active.add(id)
++  }
++  return [...active].pop()
++}
++class Choice extends SuggestModal {
++  constructor(app, prompt, options, choose) {
++    super(app)
++    this.options = options
++    this.choose = choose
++    this.setPlaceholder(prompt)
++  }
++  getSuggestions(query) {
++    return this.options.filter((x) => x.name.toLowerCase().includes(query.toLowerCase()))
++  }
++  renderSuggestion(item, el) {
++    el.setText(item.name)
++  }
++  onChooseSuggestion(item) {
++    this.choose(item.value)
++  }
++}
++class Input extends Modal {
++  constructor(app, caption, check, done) {
++    super(app)
++    this.caption = caption
++    this.check = check
++    this.done = done
++  }
++  onOpen() {
++    this.setTitle(this.caption)
++    const input = this.contentEl.createEl("input", { type: "text" })
++    input.setAttribute("aria-label", this.caption)
++    const save = () => {
++      const value = input.value.trim()
++      const error = this.check(value)
++      if (error) return new Notice(error)
++      this.close()
++      this.done(value)
++    }
++    new Setting(this.contentEl).addButton((b) => b.setButtonText("Insert").setCta().onClick(save))
++    input.addEventListener("keydown", (e) => {
++      if (e.key === "Enter" && !e.isComposing) {
++        e.preventDefault()
++        save()
++      }
++    })
++    input.focus()
++  }
++  onClose() {
++    this.contentEl.empty()
++  }
++}
++
++module.exports = class AnnotationPlugin extends Plugin {
++  async onload() {
++    this.labels = (await this.loadData()) || {}
++    this.addRibbonIcon("highlighter", "Annotate selection", () => this.start())
++    this.addCommand({
++      id: "annotate",
++      name: "Annotate selection",
++      editorCallback: () => this.start(),
++    })
++    this.registerEvent(
++      this.app.workspace.on("editor-menu", (menu, editor, view) => {
++        for (const category of Object.keys(presets)) {
++          menu.addItem((item) =>
++            item
++              .setTitle(title(category) + "…")
++              .setSection("argumentation")
++              .onClick(() => this.start(category, view)),
++          )
++        }
++      }),
++    )
++  }
++  pick(prompt, options, choose) {
++    new Choice(
++      this.app,
++      prompt,
++      options.map((value) => (typeof value === "string" ? { name: title(value), value } : value)),
++      choose,
++    ).open()
++  }
++  input(prompt, check, done) {
++    new Input(this.app, prompt, check, done).open()
++  }
++  start(category, supplied) {
++    const view = supplied || this.app.workspace.getActiveViewOfType(MarkdownView)
++    if (!view?.file || !view.editor) return new Notice("Open a Markdown note in editing mode.")
++    const { editor, file } = view
++    const source = editor.getValue()
++    const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(source)
++    let classes
++    try {
++      classes = fm && parseYaml(fm[1])?.cssclasses
++    } catch {
++      return new Notice("Check the YAML properties at the top of this note.")
++    }
++    if (![classes].flat().includes("annotated-transcript")) {
++      return this.pick(
++        "Enable the annotated reader for this note?",
++        ["enable", "cancel"],
++        async (answer) => {
++          if (answer !== "enable") return
++          await this.app.fileManager.processFrontMatter(file, (metadata) => {
++            metadata.cssclasses = [
++              ...new Set([metadata.cssclasses || []].flat().concat("annotated-transcript")),
++            ]
++          })
++          new Notice("Reader enabled. Select a passage and choose an annotation.")
++        },
++      )
++    }
++    const from = editor.getCursor("from"),
++      to = editor.getCursor("to")
++    const selected = editor.getRange(from, to)
++    const scanned = searchable(source)
++    const unchanged = () => {
++      if (view.file === file && editor.getValue() === source) return true
++      new Notice("The note changed. Select the passage again.")
++      return false
++    }
++    const pickId = (done) => {
++      const active = currentArg(scanned, editor.posToOffset(from))
++      const ids = [...new Set([active, ...allArgs(scanned)].filter(Boolean))]
++      this.pick(
++        "Choose an argument",
++        [...ids.map((value) => ({ name: value, value })), { name: "New argument…", value: null }],
++        (id) => {
++          if (id) return done(id)
++          this.input(
++            "New argument ID",
++            (value) =>
++              !/^[\w.-]+$/.test(value)
++                ? "Use letters, digits, dots, underscores or hyphens."
++                : ids.includes(value)
++                  ? "This argument already exists."
++                  : "",
++            done,
++          )
++        },
++      )
++    }
++    const insert = (kind, label) => {
++      if (kind === "highlight") {
++        if (!selected) return new Notice("Select the words to highlight first.")
++        const wrap = (id) => {
++          if (!unchanged()) return
++          const tag = "highlight:" + label + (id ? ":" + id : "")
++          editor.replaceRange("<" + tag + ">" + selected + "</" + tag + ">", from, to)
++        }
++        if (label === "argument") return pickId(wrap)
++        return wrap()
++      }
++      if (kind === "inline") {
++        return this.input(
++          "Add " + label,
++          (value) => (value ? "" : "Enter some text."),
++          (value) => {
++            if (!unchanged()) return
++            const safe = value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
++            editor.replaceRange("<inline:" + label + ">" + safe + "</inline:" + label + ">", to)
++          },
++        )
++      }
++      const append = (header, body) => {
++        if (!unchanged()) return
++        const end = editor.offsetToPos(source.length)
++        editor.replaceRange(
++          "\n\n> " + header + "\n" + body.map((line) => "> " + line).join("\n") + "\n",
++          end,
++        )
++        editor.setCursor({ line: end.line + 3, ch: 2 + body[0].length })
++        editor.focus()
++      }
++      if (label !== "argument") return append("[!annotation|" + label + "] " + title(label), [""])
++      pickId((id) =>
++        this.pick("Framework for " + id, Object.keys(frameworks), (framework) => {
++          const header = "[!argument|" + id + ":" + framework + "]"
++          const existing = scanned
++            .split("\n")
++            .findIndex((line) => line.trimStart().startsWith("> " + header))
++          if (existing >= 0) {
++            if (!unchanged()) return
++            const pos = { line: existing, ch: 0 }
++            editor.setCursor(pos)
++            editor.scrollIntoView({ from: pos, to: pos }, true)
++            editor.focus()
++          } else append(header + " " + title(framework) + " · " + id, frameworks[framework])
++        }),
++      )
++    }
++    const chooseLabel = (kind) => {
++      const discovered = new Set([...presets[kind], ...(this.labels[kind] || [])])
++      for (const m of scanned.matchAll(
++        /<(highlight|inline):([\p{L}\p{N}_-]+)(?=[:>])|\[!annotation\|([\p{L}\p{N}_-]+)\]/giu,
++      )) {
++        if ((m[1]?.toLowerCase() || "callout") === kind)
++          discovered.add((m[2] || m[3]).toLowerCase())
++      }
++      this.pick(
++        title(kind) + " label",
++        [...discovered, { name: "New label…", value: null }],
++        (selectedLabel) => {
++          if (selectedLabel) return insert(kind, selectedLabel)
++          this.input(
++            "New " + kind + " label",
++            (value) =>
++              /^[\p{L}\p{N}_ -]+$/u.test(value)
++                ? ""
++                : "Use letters, digits, spaces, hyphens or underscores.",
++            async (value) => {
++              const label = value.toLowerCase().replace(/\s+/g, "-")
++              this.labels[kind] = [...new Set([...(this.labels[kind] || []), label])]
++              await this.saveData(this.labels)
++              insert(kind, label)
++            },
++          )
++        },
++      )
++    }
++    if (category) chooseLabel(category)
++    else this.pick("Annotate selection", Object.keys(presets), chooseLabel)
++  }
++}
+diff --git a/obsidian-plugin/argumentation-annotations/manifest.json b/obsidian-plugin/argumentation-annotations/manifest.json
+new file mode 100644
+index 0000000..a64b10c
+--- /dev/null
++++ b/obsidian-plugin/argumentation-annotations/manifest.json
+@@ -0,0 +1,9 @@
++{
++  "id": "argumentation-annotations",
++  "name": "Argumentation Annotations",
++  "version": "1.0.0",
++  "minAppVersion": "1.5.0",
++  "description": "Mark transcript passages, insert inline notes, and link framework analyses to arguments.",
++  "author": "Argumentation project",
++  "isDesktopOnly": false
++}
+diff --git a/obsidian-plugin/argumentation-annotations/package.json b/obsidian-plugin/argumentation-annotations/package.json
+new file mode 100644
+index 0000000..b248d85
+--- /dev/null
++++ b/obsidian-plugin/argumentation-annotations/package.json
+@@ -0,0 +1 @@
++{"type":"commonjs","private":true}
+diff --git a/quartz/processors/annotationSource.ts b/quartz/processors/annotationSource.ts
+new file mode 100644
+index 0000000..ee7fbe7
+--- /dev/null
++++ b/quartz/processors/annotationSource.ts
+@@ -0,0 +1,42 @@
++import type { Root, RootContent } from "mdast"
++import { parse } from "yaml"
++
++// Convert author-facing angle markers before Markdown interprets them as URI autolinks.
++// Use Markdown's own source ranges to leave code, math and link destinations verbatim.
++export function annotationSource(source: string, tree: Root): string {
++  if (!/<\/?(?:inline|highlight):/i.test(source)) return source
++  const header = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(source)
++  if (!header) return source
++  const classes = parse(header[1])?.cssclasses
++  if (![classes].flat().includes("annotated-transcript")) return source
++  const allowed: [number, number][] = []
++  function collect(node: RootContent | Root) {
++    const start = node.position?.start.offset
++    const end = node.position?.end.offset
++    if (
++      start !== undefined &&
++      end !== undefined &&
++      (node.type === "text" ||
++        (node.type === "link" && /^<(highlight|inline):/i.test(source.slice(start, end))))
++    ) {
++      allowed.push([start, end])
++    } else if ("children" in node) node.children.forEach(collect)
++  }
++  collect(tree)
++  const tag = /<(\/?)(highlight|inline):([\p{L}\p{N}_-]+)(?::([\w.-]+))?>/giu
++  let range = 0
++  return source.replace(tag, (raw, close, category, label, id, index) => {
++    while (range < allowed.length && allowed[range][1] <= index) range++
++    if (!allowed[range] || allowed[range][0] > index || allowed[range][1] < index + raw.length)
++      return raw
++    let boundary = index
++    while (boundary > 0 && source[boundary - 1] === "\\") boundary--
++    if ((index - boundary) % 2) return raw
++    label = label.toLowerCase()
++    if (category.toLowerCase() === "inline") {
++      if (id) return raw
++      return close ? "</span>" : '<span data-ar-inline="' + label + '">'
++    }
++    return "{" + close + "highlight:" + label + (id ? ":" + id : "") + "}"
++  })
++}
+diff --git a/quartz/processors/argumentAnnotations.ts b/quartz/processors/argumentAnnotations.ts
+index ea06327..e9f919c 100644
+--- a/quartz/processors/argumentAnnotations.ts
++++ b/quartz/processors/argumentAnnotations.ts
+@@ -6,12 +6,14 @@ export function argumentAnnotations() {
+   return (tree: Root, file: VFile) => {
+     if (!file.data.frontmatter?.cssclasses?.includes("annotated-transcript")) return
+     const active = new Map<string, { kind: string; id?: string }>()
+-    const marker = /\{(\/?)(argument|evidence|definition|important)(?::([\w.-]+))?\}/gi
+-    const warn = (message: string) => console.warn(`[annotated-transcript] ${file.path}: ${message}`)
++    const marker =
++      /\{(\/?)(?:highlight:([\p{L}\p{N}_-]+)|(argument|evidence|definition|important|unimportant))(?::([\w.-]+))?\}/giu
++    const warn = (message: string) =>
++      console.warn(`[annotated-transcript] ${file.path}: ${message}`)
+ 
+     function passage(value: string): ElementContent {
+       const text = { type: "text" as const, value }
+-      if (!active.size) return text
++      if (!active.size || !value.trim()) return text
+       const labels = [...active.values()]
+       return {
+         type: "element",
+@@ -34,8 +36,8 @@ export function argumentAnnotations() {
+           let start = 0
+           for (const match of child.value.matchAll(marker)) {
+             if (match.index > start) children.push(passage(child.value.slice(start, match.index)))
+-            const [, close, type, id] = match
+-            const kind = type.toLowerCase()
++            const [, close, label, preset, id] = match
++            const kind = (label ?? preset).toLowerCase()
+             const key = kind + ":" + (id ?? "")
+             if (close) {
+               if (!active.delete(key)) warn("Unmatched closing marker " + match[0])
+@@ -53,6 +55,8 @@ export function argumentAnnotations() {
+           !["code", "pre", "script", "style", "svg", "math", "comment", "note"].includes(
+             child.tagName,
+           ) &&
++          !Object.hasOwn(child.properties, "dataArInline") &&
++          !Object.hasOwn(child.properties, "data-ar-inline") &&
+           !Object.hasOwn(child.properties, "dataCallout") &&
+           !Object.hasOwn(child.properties, "data-callout")
+         ) {
+@@ -63,6 +67,13 @@ export function argumentAnnotations() {
+       node.children = children as typeof node.children
+     }
+     annotate(tree)
++    if (file.data.relativePath)
++      tree.children.push({
++        type: "element",
++        tagName: "span",
++        properties: { hidden: true, "data-ar-source": file.data.relativePath },
++        children: [],
++      })
+     if (active.size) warn("Unclosed markers: " + [...active.keys()].join(", "))
+   }
+ }
+diff --git a/quartz/processors/parse.ts b/quartz/processors/parse.ts
+index 9f9e6bd..49f4a23 100644
+--- a/quartz/processors/parse.ts
++++ b/quartz/processors/parse.ts
+@@ -1,3 +1,4 @@
++import { annotationSource } from "./annotationSource"
+ import esbuild from "esbuild"
+ import { argumentAnnotations } from "./argumentAnnotations"
+ import remarkParse from "remark-parse"
+@@ -106,7 +107,12 @@ export function createFileParser(ctx: BuildCtx, fps: FilePath[]) {
+         file.data.relativePath = path.posix.relative(argv.directory, file.path) as FilePath
+         file.data.slug = slugifyFilePath(file.data.relativePath)
+ 
+-        const ast = processor.parse(file)
++        let ast = processor.parse(file)
++        const normalized = annotationSource(String(file.value), ast)
++        if (normalized !== file.value) {
++          file.value = normalized
++          ast = processor.parse(file)
++        }
+         const newAst = await processor.run(ast, file)
+         res.push([newAst, file])
+ 
+diff --git a/quartz/static/annotated-transcript.js b/quartz/static/annotated-transcript.js
+index e5edfb0..61fd562 100644
+--- a/quartz/static/annotated-transcript.js
++++ b/quartz/static/annotated-transcript.js
+@@ -1,17 +1,35 @@
+ // The Markdown remains the source of truth. Each visit starts in transcript-only mode.
+-(() => {
++;(() => {
+   if (window.argumentReaderInstalled) return
+   window.argumentReaderInstalled = true
+-  const categories = {
+-    argument: "Arguments", evidence: "Evidence", definition: "Definitions", important: "Important",
++  const defaults = new Map(
++    Object.entries({
++      argument: "#ab88dc",
++      evidence: "#79a5db",
++      important: "#ecc359",
++      unimportant: "#b0b1b6",
++      definition: "#59b5a6",
++    }),
++  )
++  const pretty = (key) => key.charAt(0).toUpperCase() + key.slice(1).replace(/[-_]/g, " ")
++  const preference = (label) => "quartz-annotation-color:" + label
++  function defaultColor(key) {
++    const palette = ["#94c77b", "#df927a", "#cb8bb8", "#76b4d0", "#c4ad69"]
++    const hash = Array.from(key).reduce((sum, char) => sum + char.codePointAt(0), 0)
++    return defaults.get(key) || palette[hash % palette.length]
+   }
+ 
+   function setup() {
+     const article = document.querySelector(".center article.annotated-transcript")
+     if (!article || article.querySelector(".ar-controls")) return
+     const parts = [...article.querySelectorAll("[data-kinds]")]
+-    const notes = [...article.querySelectorAll("comment, note")]
+-    const cards = [...article.querySelectorAll(".callout")].filter(card => !card.parentElement.closest(".callout"))
++    const notes = [...article.querySelectorAll("comment, note, [data-ar-inline]")].filter(
++      (note) => !note.closest(".callout"),
++    )
++    const inlineLabel = (note) => note.dataset.arInline || note.localName
++    const cards = [...article.querySelectorAll(".callout")].filter(
++      (card) => !card.parentElement.closest(".callout"),
++    )
+     const controls = document.createElement("details")
+     controls.className = "ar-controls"
+     const summary = document.createElement("summary")
+@@ -40,15 +58,17 @@
+ 
+     const argumentsById = new Map()
+     const others = []
+-    const ids = part => (part.dataset.arguments || "").split(" ").filter(Boolean)
++    const ids = (part) => (part.dataset.arguments || "").split(" ").filter(Boolean)
+     for (const part of parts) {
+       for (const id of ids(part)) argumentsById.set(id, [])
+     }
+     for (const card of cards) {
+-      const [, id, framework] = (card.dataset.calloutMetadata || "").match(/^([\w.-]+):([\w.-]+)$/) || []
++      const [, id, framework] =
++        (card.dataset.calloutMetadata || "").match(/^([\w.-]+):([\w.-]+)$/) || []
+       const entry = document.createElement("details")
+       const title = document.createElement("summary")
+-      title.textContent = card.querySelector(".callout-title-inner")?.textContent.trim() || card.dataset.callout
++      title.textContent =
++        card.querySelector(".callout-title-inner")?.textContent.trim() || card.dataset.callout
+       entry.append(title)
+       // Move the rendered Markdown, including tables, links and nested callouts.
+       for (const child of [...card.childNodes]) {
+@@ -58,24 +78,97 @@
+       if (card.dataset.callout === "argument" && id) {
+         if (!argumentsById.has(id)) argumentsById.set(id, [])
+         argumentsById.get(id).push({ entry, framework })
+-      } else others.push(entry)
++      } else
++        others.push({
++          entry,
++          label:
++            card.dataset.callout === "annotation"
++              ? card.dataset.calloutMetadata || "annotation"
++              : card.dataset.callout,
++        })
+     }
+     const filters = new Map()
+-    function checkbox(key, name) {
++    const colors = new Map()
++    function group(name) {
++      const section = document.createElement("fieldset")
++      const legend = document.createElement("legend")
++      legend.textContent = name
++      section.append(legend)
++      controls.append(section)
++      return section
++    }
++    function checkbox(section, key, name) {
+       const label = document.createElement("label")
+       const field = document.createElement("input")
+       field.type = "checkbox"
+       label.append(field, document.createTextNode(" " + name))
+-      controls.append(label)
++      section.append(label)
+       filters.set(key, field)
+       field.addEventListener("change", update)
+     }
+-    for (const [key, title] of Object.entries(categories)) {
+-      if (parts.some(part => part.dataset.kinds.split(" ").includes(key)) ||
+-        (key === "argument" && argumentsById.size)) checkbox(key, title)
++    const kinds = new Set(parts.flatMap((part) => part.dataset.kinds.split(" ")))
++    if (argumentsById.size) kinds.add("argument")
++    if (kinds.size) {
++      const section = group("Highlights")
++      for (const key of kinds) {
++        const row = document.createElement("span")
++        section.append(row)
++        checkbox(row, "highlight:" + key, pretty(key))
++        const swatch = document.createElement("input")
++        swatch.type = "color"
++        swatch.dataset.label = key
++        swatch.setAttribute("aria-label", pretty(key) + " highlight colour")
++        let color = defaultColor(key)
++        try {
++          const stored = localStorage.getItem(preference(key))
++          if (/^#[0-9a-f]{6}$/i.test(stored)) color = stored
++        } catch {}
++        colors.set(key, color)
++        swatch.value = color
++        swatch.addEventListener("input", () => {
++          colors.set(key, swatch.value)
++          try {
++            localStorage.setItem(preference(key), swatch.value)
++          } catch {}
++          update()
++        })
++        row.append(swatch)
++      }
++      const reset = document.createElement("button")
++      reset.type = "button"
++      reset.textContent = "Reset colours"
++      reset.addEventListener("click", () => {
++        for (const swatch of section.querySelectorAll("input[type=color]")) {
++          const key = swatch.dataset.label
++          colors.set(key, defaultColor(key))
++          swatch.value = defaultColor(key)
++          try {
++            localStorage.removeItem(preference(key))
++          } catch {}
++        }
++        update()
++      })
++      section.append(reset)
++    }
++    if (notes.length) {
++      const section = group("Inline")
++      for (const key of new Set(notes.map(inlineLabel)))
++        checkbox(section, "inline:" + key, pretty(key))
++    }
++    if (others.length) {
++      const section = group("Callouts")
++      for (const key of new Set(others.map((card) => card.label)))
++        checkbox(section, "callout:" + key, pretty(key))
++    }
++    const source = article.querySelector("[data-ar-source]")?.dataset.arSource
++    if (source) {
++      const edit = document.createElement("a")
++      edit.textContent = "Edit on GitHub"
++      edit.href =
++        "https://github.com/LT-LUI/Argumentation/edit/v5/content/" +
++        source.split("/").map(encodeURIComponent).join("/")
++      controls.append(edit)
+     }
+-    if (notes.length) checkbox("comments", "Notes and comments")
+-    if (others.length) checkbox("callouts", "Other callouts")
+     const chooser = document.createElement("select")
+     chooser.setAttribute("aria-label", "Select an argument")
+     chooser.add(new Option("Select an argument", ""))
+@@ -87,59 +180,89 @@
+       const marker = document.createElement("button")
+       marker.type = "button"
+       marker.className = "ar-note"
+-      marker.textContent = note.localName === "note" ? "Note" : "Comment"
++      marker.textContent = pretty(inlineLabel(note))
+       marker.setAttribute("aria-expanded", "false")
+       note.before(marker)
+       marker.addEventListener("click", () => {
+         marker.setAttribute("aria-expanded", String(note.classList.toggle("ar-open")))
+       })
+     }
+-    for (const part of parts.filter(part => ids(part).length)) {
++    for (const part of parts.filter((part) => ids(part).length)) {
+       const activate = () => {
+-        if (enabled("argument")) selectArgument(ids(part)[0])
++        if (enabled("highlight:argument")) selectArgument(ids(part)[0])
+       }
+       part.addEventListener("click", activate)
+-      part.addEventListener("keydown", event => {
++      part.addEventListener("keydown", (event) => {
+         if (event.target === part && ["Enter", " "].includes(event.key)) {
+           event.preventDefault()
+           activate()
+         }
+       })
+     }
+-    function enabled(key) { return controls.open && filters.get(key)?.checked }
++    function enabled(key) {
++      return controls.open && filters.get(key)?.checked
++    }
+     function selectArgument(id) {
+       chooser.value = id
+       update()
+       if (!desktop.matches && !panel.hidden) panel.scrollIntoView({ block: "start" })
+     }
+     function update() {
+-      for (const key of filters.keys()) article.classList.toggle("ar-" + key, !!enabled(key))
+-      chooser.hidden = !enabled("argument")
++      article.classList.toggle("ar-argument", !!enabled("highlight:argument"))
++      chooser.hidden = !enabled("highlight:argument")
+       if (chooser.hidden) chooser.value = ""
+       for (const part of parts) {
++        const visible = part.dataset.kinds.split(" ").filter((key) => enabled("highlight:" + key))
++        const bands = visible.map(
++          (key) => "color-mix(in srgb, " + colors.get(key) + " 38%, transparent)",
++        )
++        part.style.backgroundColor = bands.length === 1 ? bands[0] : ""
++        part.style.backgroundImage =
++          bands.length > 1
++            ? "linear-gradient(to bottom, " +
++              bands
++                .map(
++                  (color, i) =>
++                    color +
++                    " " +
++                    (100 * i) / bands.length +
++                    "% " +
++                    (100 * (i + 1)) / bands.length +
++                    "%",
++                )
++                .join(", ") +
++              ")"
++            : ""
+         const argumentIds = ids(part)
+         part.classList.toggle("ar-selected", !!chooser.value && argumentIds.includes(chooser.value))
+-        if (enabled("argument") && argumentIds.length) {
++        if (enabled("highlight:argument") && argumentIds.length) {
+           part.tabIndex = 0
+           part.setAttribute("role", "button")
+-          part.title = argumentIds.join(", ")
+         } else {
+           part.removeAttribute("role")
+           part.removeAttribute("tabindex")
+-          part.removeAttribute("title")
+         }
++        const labels = visible.map(pretty)
++        if (enabled("highlight:argument")) labels.push(...argumentIds)
++        if (labels.length) part.title = labels.join(" · ")
++        else part.removeAttribute("title")
+       }
+-      if (!enabled("comments")) {
+-        for (const note of notes) {
++      for (const note of notes) {
++        const visible = !!enabled("inline:" + inlineLabel(note))
++        note.previousElementSibling.hidden = !visible
++        if (!visible) {
+           note.classList.remove("ar-open")
+           note.previousElementSibling.setAttribute("aria-expanded", "false")
+         }
+       }
+       const cards = argumentsById.get(chooser.value) || []
+-      const entries = cards.map(card => card.entry)
+-      if (enabled("callouts")) entries.push(...others)
++      const entries = cards.map((card) => card.entry)
++      entries.push(
++        ...others.filter((card) => enabled("callout:" + card.label)).map((card) => card.entry),
++      )
+       if (panel.dataset.argument !== chooser.value) {
+-        const first = cards.find(card => card.framework.toLowerCase() === "standard_form") || cards[0]
++        const first =
++          cards.find((card) => card.framework.toLowerCase() === "standard_form") || cards[0]
+         for (const card of cards) card.entry.open = card === first
+         panel.dataset.argument = chooser.value
+       }
+diff --git a/quartz/styles/custom.scss b/quartz/styles/custom.scss
+index 8e35131..db2bfe7 100644
+--- a/quartz/styles/custom.scss
++++ b/quartz/styles/custom.scss
+@@ -59,21 +59,18 @@ article .fold-controls button:focus-visible {
+ 
+ // Opt-in transcript reader. The published HTML starts with only the speech visible.
+ article.annotated-transcript {
+-  .callout, comment, note, .ar-note { display: none; }
+-  &.ar-comments .ar-note { display: inline; }
+-  &.ar-comments .ar-open {
++  .callout, comment, note, [data-ar-inline], .ar-note[hidden] { display: none; }
++  & .ar-open {
+     display: inline;
+     color: var(--secondary);
+     padding-inline: .35em;
+     font-style: italic;
+   }
+-  &.ar-argument [data-kinds~="argument"] {
+-    background: color-mix(in srgb, #ab88dc 28%, transparent);
+-  }
+   &.ar-argument [data-arguments]:not([data-arguments=""]) { cursor: pointer; }
+-  &.ar-definition [data-kinds~="definition"] { border-bottom: 2px dashed #4eab9c; }
+-  &.ar-evidence [data-kinds~="evidence"] { text-decoration: underline 2px #799dc6; }
+-  &.ar-important [data-kinds~="important"] { box-shadow: inset 0 -.35em #c598335f; }
++  .ar-controls fieldset { margin: .5rem 0; border: 1px solid var(--lightgray); }
++  .ar-controls fieldset > span { display: inline-flex; align-items: baseline; margin-right: .8rem; }
++  .ar-controls input[type=color] { width: 1.5rem; height: 1.25rem; padding: 0; cursor: pointer; }
++  .ar-controls > a { margin-right: 1rem; }
+   .ar-selected { outline: 1px solid var(--secondary); }
+   .ar-controls { margin: .75rem 0; }
+   .ar-controls summary { cursor: pointer; color: var(--secondary); }

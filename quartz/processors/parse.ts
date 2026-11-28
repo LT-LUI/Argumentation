@@ -1,3 +1,4 @@
+import { annotationSource } from "./annotationSource"
 import esbuild from "esbuild"
 import { argumentAnnotations } from "./argumentAnnotations"
 import remarkParse from "remark-parse"
@@ -106,7 +107,12 @@ export function createFileParser(ctx: BuildCtx, fps: FilePath[]) {
         file.data.relativePath = path.posix.relative(argv.directory, file.path) as FilePath
         file.data.slug = slugifyFilePath(file.data.relativePath)
 
-        const ast = processor.parse(file)
+        let ast = processor.parse(file)
+        const normalized = annotationSource(String(file.value), ast)
+        if (normalized !== file.value) {
+          file.value = normalized
+          ast = processor.parse(file)
+        }
         const newAst = await processor.run(ast, file)
         res.push([newAst, file])
 

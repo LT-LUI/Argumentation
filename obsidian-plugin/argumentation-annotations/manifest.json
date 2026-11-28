@@ -1,0 +1,9 @@
+{
+  "id": "argumentation-annotations",
+  "name": "Argumentation Annotations",
+  "version": "1.0.0",
+  "minAppVersion": "1.5.0",
+  "description": "Mark transcript passages, insert inline notes, and link framework analyses to arguments.",
+  "author": "Argumentation project",
+  "isDesktopOnly": false
+}
