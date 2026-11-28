@@ -59,21 +59,18 @@ article .fold-controls button:focus-visible {
 
 // Opt-in transcript reader. The published HTML starts with only the speech visible.
 article.annotated-transcript {
-  .callout, comment, note, .ar-note { display: none; }
-  &.ar-comments .ar-note { display: inline; }
-  &.ar-comments .ar-open {
+  .callout, comment, note, [data-ar-inline], .ar-note[hidden] { display: none; }
+  & .ar-open {
     display: inline;
     color: var(--secondary);
     padding-inline: .35em;
     font-style: italic;
   }
-  &.ar-argument [data-kinds~="argument"] {
-    background: color-mix(in srgb, #ab88dc 28%, transparent);
-  }
   &.ar-argument [data-arguments]:not([data-arguments=""]) { cursor: pointer; }
-  &.ar-definition [data-kinds~="definition"] { border-bottom: 2px dashed #4eab9c; }
-  &.ar-evidence [data-kinds~="evidence"] { text-decoration: underline 2px #799dc6; }
-  &.ar-important [data-kinds~="important"] { box-shadow: inset 0 -.35em #c598335f; }
+  .ar-controls fieldset { margin: .5rem 0; border: 1px solid var(--lightgray); }
+  .ar-controls fieldset > span { display: inline-flex; align-items: baseline; margin-right: .8rem; }
+  .ar-controls input[type=color] { width: 1.5rem; height: 1.25rem; padding: 0; cursor: pointer; }
+  .ar-controls > a { margin-right: 1rem; }
   .ar-selected { outline: 1px solid var(--secondary); }
   .ar-controls { margin: .75rem 0; }
   .ar-controls summary { cursor: pointer; color: var(--secondary); }

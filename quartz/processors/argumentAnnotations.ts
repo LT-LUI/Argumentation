@@ -6,12 +6,14 @@ export function argumentAnnotations() {
   return (tree: Root, file: VFile) => {
     if (!file.data.frontmatter?.cssclasses?.includes("annotated-transcript")) return
     const active = new Map<string, { kind: string; id?: string }>()
-    const marker = /\{(\/?)(argument|evidence|definition|important)(?::([\w.-]+))?\}/gi
-    const warn = (message: string) => console.warn(`[annotated-transcript] ${file.path}: ${message}`)
+    const marker =
+      /\{(\/?)(?:highlight:([\p{L}\p{N}_-]+)|(argument|evidence|definition|important|unimportant))(?::([\w.-]+))?\}/giu
+    const warn = (message: string) =>
+      console.warn(`[annotated-transcript] ${file.path}: ${message}`)
 
     function passage(value: string): ElementContent {
       const text = { type: "text" as const, value }
-      if (!active.size) return text
+      if (!active.size || !value.trim()) return text
       const labels = [...active.values()]
       return {
         type: "element",
@@ -34,8 +36,8 @@ export function argumentAnnotations() {
           let start = 0
           for (const match of child.value.matchAll(marker)) {
             if (match.index > start) children.push(passage(child.value.slice(start, match.index)))
-            const [, close, type, id] = match
-            const kind = type.toLowerCase()
+            const [, close, label, preset, id] = match
+            const kind = (label ?? preset).toLowerCase()
             const key = kind + ":" + (id ?? "")
             if (close) {
               if (!active.delete(key)) warn("Unmatched closing marker " + match[0])
@@ -53,6 +55,8 @@ export function argumentAnnotations() {
           !["code", "pre", "script", "style", "svg", "math", "comment", "note"].includes(
             child.tagName,
           ) &&
+          !Object.hasOwn(child.properties, "dataArInline") &&
+          !Object.hasOwn(child.properties, "data-ar-inline") &&
           !Object.hasOwn(child.properties, "dataCallout") &&
           !Object.hasOwn(child.properties, "data-callout")
         ) {
@@ -63,6 +67,13 @@ export function argumentAnnotations() {
       node.children = children as typeof node.children
     }
     annotate(tree)
+    if (file.data.relativePath)
+      tree.children.push({
+        type: "element",
+        tagName: "span",
+        properties: { hidden: true, "data-ar-source": file.data.relativePath },
+        children: [],
+      })
     if (active.size) warn("Unclosed markers: " + [...active.keys()].join(", "))
   }
 }
