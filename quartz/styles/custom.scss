@@ -96,3 +96,10 @@ article.annotated-transcript {
   }
   .sidebar.right:has(.ar-panel:not([hidden])) > :not(.ar-panel) { display: none; }
 }
+
+article.annotated-transcript .ar-inline-list {
+  display: block;
+  padding-inline-start: 1.6em;
+  margin-block: .3em;
+  > [role="listitem"] { display: list-item; list-style: disc outside; }
+}
