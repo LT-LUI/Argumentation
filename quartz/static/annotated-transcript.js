@@ -211,6 +211,10 @@
       article.classList.toggle("ar-argument", !!enabled("highlight:argument"))
       chooser.hidden = !enabled("highlight:argument")
       if (chooser.hidden) chooser.value = ""
+      else if (!chooser.value && panel.hidden) {
+        const first = [...argumentsById].find(([, cards]) => cards.length)
+        if (first) chooser.value = first[0]
+      }
       for (const part of parts) {
         const visible = part.dataset.kinds.split(" ").filter((key) => enabled("highlight:" + key))
         const bands = visible.map(
